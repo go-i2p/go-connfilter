@@ -91,7 +91,8 @@ Close implements the net.Listener Close method.
 type RequestCallback func(*http.Request) error
 ```
 
-RequestCallback is called for each HTTP request intercepted.
+RequestCallback is called for each HTTP request intercepted. It gets the request
+without its body, which is passed on as it is.
 
 #### type ResponseCallback
 
@@ -99,4 +100,5 @@ RequestCallback is called for each HTTP request intercepted.
 type ResponseCallback func(*http.Response) error
 ```
 
-ResponseCallback is called for each HTTP response intercepted.
+ResponseCallback is called for each HTTP response intercepted. It gets the
+response without its body, which is passed on as it is.
