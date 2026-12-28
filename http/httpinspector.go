@@ -7,8 +7,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -20,10 +22,12 @@ var (
 	ErrClosedInspector     = errors.New("inspector is closed")
 )
 
-// RequestCallback is called for each HTTP request intercepted.
+// RequestCallback is called for each HTTP request intercepted. It gets the
+// request without its body, which is passed on as it is.
 type RequestCallback func(*http.Request) error
 
-// ResponseCallback is called for each HTTP response intercepted.
+// ResponseCallback is called for each HTTP response intercepted. It gets the
+// response without its body, which is passed on as it is.
 type ResponseCallback func(*http.Response) error
 
 // Config contains configuration options for the HTTP inspector.
@@ -76,10 +80,7 @@ func (i *Inspector) Accept() (net.Conn, error) {
 		return nil, err
 	}
 
-	return &inspectedConn{
-		Conn:   conn,
-		config: i.config,
-	}, nil
+	return newInspectedConn(conn, i.config), nil
 }
 
 // Close implements the net.Listener Close method.
@@ -100,16 +101,31 @@ func (i *Inspector) Addr() net.Addr {
 	return i.listener.Addr()
 }
 
-// inspectedConn wraps a net.Conn to provide HTTP inspection.
+// inspectedConn wraps a net.Conn to provide HTTP inspection. Requests are read
+// from the connection and responses are written to it.
 type inspectedConn struct {
 	net.Conn
-	config     Config
-	reader     *bufio.Reader
-	writer     *bufio.Writer
-	readMu     sync.Mutex
-	writeMu    sync.Mutex
-	firstRead  bool
-	firstWrite bool
+	readMu    sync.Mutex
+	writeMu   sync.Mutex
+	requests  *messageFilter
+	responses *messageFilter
+	pending   []byte // read from the connection, but not by the caller yet
+	readErr   error
+
+	mu      sync.Mutex // protects methods and raw
+	methods []string   // of the requests without a response
+	raw     bool       // the connection no longer carries HTTP
+}
+
+func newInspectedConn(conn net.Conn, config Config) *inspectedConn {
+	c := &inspectedConn{Conn: conn}
+	c.requests = &messageFilter{isHTTP: isRequest, rewrite: func(head []byte) ([]byte, body, error) {
+		return c.rewriteRequest(head, config.OnRequest)
+	}}
+	c.responses = &messageFilter{isHTTP: isResponse, rewrite: func(head []byte) ([]byte, body, error) {
+		return c.rewriteResponse(head, config.OnResponse)
+	}}
+	return c
 }
 
 // Read implements the net.Conn Read method with HTTP inspection.
@@ -117,17 +133,28 @@ func (c *inspectedConn) Read(b []byte) (int, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 
-	if c.reader == nil {
-		c.reader = bufio.NewReader(c.Conn)
+	if len(b) == 0 {
+		return 0, nil
 	}
-
-	// Only inspect the first read for HTTP requests
-	if !c.firstRead && c.config.OnRequest != nil {
-		c.firstRead = true
-		return c.handleHTTPRequest(b)
+	for len(c.pending) == 0 {
+		if c.readErr != nil {
+			return 0, c.readErr
+		}
+		buf := make([]byte, max(len(b), 4096))
+		n, err := c.Conn.Read(buf)
+		if n > 0 {
+			if c.isRaw() {
+				c.requests.passThrough()
+			}
+			c.pending, c.readErr = c.requests.filter(buf[:n])
+		}
+		if len(c.pending) == 0 && err != nil {
+			return 0, err
+		}
 	}
-
-	return c.reader.Read(b)
+	n := copy(b, c.pending)
+	c.pending = c.pending[n:]
+	return n, nil
 }
 
 // Write implements the net.Conn Write method with HTTP inspection.
@@ -135,85 +162,148 @@ func (c *inspectedConn) Write(b []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
-	if c.writer == nil {
-		c.writer = bufio.NewWriter(c.Conn)
+	out, err := c.responses.filter(b)
+	if len(out) > 0 {
+		if _, err := c.Conn.Write(out); err != nil {
+			return 0, err
+		}
 	}
-
-	// Only inspect the first write for HTTP responses
-	if !c.firstWrite && c.config.OnResponse != nil {
-		c.firstWrite = true
-		return c.handleHTTPResponse(b)
-	}
-
-	return c.writer.Write(b)
-}
-
-// handleHTTPRequest processes incoming HTTP requests.
-func (c *inspectedConn) handleHTTPRequest(b []byte) (int, error) {
-	// Peek to verify HTTP request
-	peek, err := c.reader.Peek(4)
 	if err != nil {
 		return 0, err
 	}
-
-	// Check for HTTP method
-	if !isHTTPMethod(string(peek)) {
-		return c.reader.Read(b)
-	}
-
-	// Read and parse the request
-	req, err := http.ReadRequest(c.reader)
-	if err != nil {
-		return 0, fmt.Errorf("%w: %v", ErrMalformedHTTP, err)
-	}
-	defer req.Body.Close()
-
-	// Apply request callback
-	if err := c.config.OnRequest(req); err != nil {
-		return 0, fmt.Errorf("request modification failed: %w", err)
-	}
-
-	// Buffer the modified request
-	var buf bytes.Buffer
-	if err := req.Write(&buf); err != nil {
-		return 0, fmt.Errorf("%w: %v", ErrInvalidModification, err)
-	}
-
-	// Copy the modified request to the output buffer
-	return copy(b, buf.Bytes()), nil
+	return len(b), nil
 }
 
-// handleHTTPResponse processes outgoing HTTP responses.
-func (c *inspectedConn) handleHTTPResponse(b []byte) (int, error) {
-	// Parse the response
-	resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(b)), nil)
-	if err != nil {
-		return c.writer.Write(b)
-	}
-	defer resp.Body.Close()
-
-	// Apply response callback
-	if err := c.config.OnResponse(resp); err != nil {
-		return 0, fmt.Errorf("response modification failed: %w", err)
-	}
-
-	// Buffer the modified response
-	var buf bytes.Buffer
-	if err := resp.Write(&buf); err != nil {
-		return 0, fmt.Errorf("%w: %v", ErrInvalidModification, err)
-	}
-
-	// Write the modified response
-	return c.writer.Write(buf.Bytes())
+func (c *inspectedConn) isRaw() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.raw
 }
 
-// isHTTPMethod checks if the given string starts with an HTTP method.
-func isHTTPMethod(s string) bool {
-	methods := []string{"GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"}
-	for _, method := range methods {
-		if strings.HasPrefix(s, method) {
-			return true
+// rewriteRequest applies the request callback to the head of a request.
+func (c *inspectedConn) rewriteRequest(head []byte, callback RequestCallback) ([]byte, body, error) {
+	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(head)))
+	if err != nil {
+		return nil, body{}, fmt.Errorf("%w: %v", ErrMalformedHTTP, err)
+	}
+	length, trailer, before := req.ContentLength, trailerNames(req.Trailer), req.URL.String()
+	chunked := isChunked(req.TransferEncoding)
+	req.Body = http.NoBody
+	if callback != nil {
+		if err := callback(req); err != nil {
+			return nil, body{}, fmt.Errorf("request modification failed: %w", err)
 		}
 	}
-	return false
+	c.mu.Lock()
+	c.methods = append(c.methods, req.Method)
+	c.mu.Unlock()
+
+	uri := req.RequestURI
+	if req.URL.String() != before {
+		uri = req.URL.RequestURI()
+	}
+	var out bytes.Buffer
+	fmt.Fprintf(&out, "%s %s HTTP/%d.%d\r\n", req.Method, uri, req.ProtoMajor, req.ProtoMinor)
+	if req.Host != "" {
+		fmt.Fprintf(&out, "Host: %s\r\n", req.Host)
+	}
+	writeHeader(&out, req.Header, chunked, trailer)
+	if chunked {
+		return out.Bytes(), body{kind: bodyChunked}, nil
+	}
+	return out.Bytes(), body{kind: bodyLength, length: length}, nil
+}
+
+// rewriteResponse applies the response callback to the head of a response.
+func (c *inspectedConn) rewriteResponse(head []byte, callback ResponseCallback) ([]byte, body, error) {
+	c.mu.Lock()
+	method := ""
+	if len(c.methods) > 0 {
+		method = c.methods[0]
+	}
+	c.mu.Unlock()
+
+	resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(head)), &http.Request{Method: method})
+	if err != nil {
+		return head, body{kind: bodyUntilClose}, nil
+	}
+	length, trailer := resp.ContentLength, trailerNames(resp.Trailer)
+	chunked := isChunked(resp.TransferEncoding)
+	resp.Body = http.NoBody
+	if callback != nil {
+		if err := callback(resp); err != nil {
+			return nil, body{}, fmt.Errorf("response modification failed: %w", err)
+		}
+	}
+
+	var out bytes.Buffer
+	fmt.Fprintf(&out, "HTTP/%d.%d %s\r\n", resp.ProtoMajor, resp.ProtoMinor, resp.Status)
+	writeHeader(&out, resp.Header, chunked, trailer)
+
+	status := resp.StatusCode
+	raw := status == http.StatusSwitchingProtocols || method == http.MethodConnect && status/100 == 2
+	c.mu.Lock()
+	if len(c.methods) > 0 && (status >= 200 || raw) {
+		c.methods = c.methods[1:]
+	}
+	c.raw = c.raw || raw
+	c.mu.Unlock()
+
+	switch {
+	case raw:
+		return out.Bytes(), body{kind: bodyUntilClose}, nil
+	case method == http.MethodHead, status < 200, status == http.StatusNoContent, status == http.StatusNotModified:
+		return out.Bytes(), body{kind: bodyLength}, nil
+	case chunked:
+		return out.Bytes(), body{kind: bodyChunked}, nil
+	case length < 0:
+		return out.Bytes(), body{kind: bodyUntilClose}, nil
+	}
+	return out.Bytes(), body{kind: bodyLength, length: length}, nil
+}
+
+func isChunked(encoding []string) bool {
+	return len(encoding) > 0 && encoding[0] == "chunked"
+}
+
+func trailerNames(trailer http.Header) string {
+	return strings.Join(slices.Sorted(maps.Keys(trailer)), ", ")
+}
+
+// writeHeader writes a header and the empty line after it. net/http removes
+// Transfer-Encoding and Trailer from the headers it parses, so a chunked
+// message gets them again.
+func writeHeader(out *bytes.Buffer, header http.Header, chunked bool, trailer string) {
+	if chunked {
+		header.Set("Transfer-Encoding", "chunked")
+		if trailer != "" {
+			header.Set("Trailer", trailer)
+		}
+	}
+	header.Write(out)
+	out.WriteString("\r\n")
+}
+
+// isRequest reports whether data starts with an HTTP method, or could with
+// more data.
+func isRequest(data []byte) (match, more bool) {
+	for i, b := range data {
+		if b == ' ' && i > 0 {
+			return true, false
+		}
+		if b < 'A' || b > 'Z' || i == maxMethodSize {
+			return false, false
+		}
+	}
+	return false, true
+}
+
+// isResponse reports whether data starts with an HTTP status line, or could
+// with more data.
+func isResponse(data []byte) (match, more bool) {
+	const version = "HTTP/1."
+	if len(data) < len(version) {
+		return false, strings.HasPrefix(version, string(data))
+	}
+	return strings.HasPrefix(string(data), version), false
 }
